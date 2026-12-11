@@ -229,7 +229,7 @@ module Heighliner
       File.write(to_file, '')
       CommandRunner.run! Config.out, "docker run --rm
         -v #{container}:#{db_data_directory}
-        -v #{to_file}:#{to_file}
+        -v #{host_path(to_file)}:#{to_file}
         ruby:alpine
         tar cvjf #{to_file} #{db_data_directory}"
     end
@@ -238,7 +238,7 @@ module Heighliner
       Config.info_out.puts 'Loading database state'
       CommandRunner.run Config.out, "docker run --rm
         -v #{to_container}:#{db_data_directory}
-        -v #{file}:#{file}
+        -v #{host_path(file)}:#{file}
         ruby:alpine
         tar xvjf #{file} -C #{db_data_directory}
           --strip #{db_data_directory.scan(%r{/}).count}"
@@ -810,6 +810,16 @@ module Heighliner
       return ENV['_HEIGHLINER_USER_HOME'] if ENV['_HEIGHLINER_POS'] == 'docker'
 
       ENV['HOME']
+    end
+
+    # Docker resolves -v sources on the host. When heighliner itself runs in
+    # docker its config dir is mounted from the user's home, so a path under it
+    # has a different name on the host.
+    def host_path(path)
+      prefix = "#{Config.config_dir}/"
+      return path unless path.start_with?(prefix)
+
+      "#{home_dir_loc}/#{File.basename(Config.config_dir)}/#{path.delete_prefix(prefix)}"
     end
 
     def ensure_setup

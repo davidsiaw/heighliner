@@ -105,7 +105,7 @@ RSpec.describe Heighliner::Cli do
                                      db_volume_name: 'x-database', db_data_directory: '/var/lib/data')
       allow(cli).to receive(:killrm)
       allow(cli).to receive(:start_db)
-      allow(Heighliner::Config).to receive_messages(out: StringIO.new, info_out: StringIO.new)
+      allow(Heighliner::Config).to receive_messages(out: StringIO.new, info_out: StringIO.new, config_dir: '/unused')
     end
 
     context 'when the snapshot command fails' do
@@ -128,6 +128,21 @@ RSpec.describe Heighliner::Cli do
       end
     end
 
+    it 'mounts the snapshot file by its host path when running in docker' do
+      allow(Heighliner::Config).to receive(:config_dir).and_return('/root/.heighliner')
+      stub_const('ENV', ENV.to_h.merge('_HEIGHLINER_POS' => 'docker', '_HEIGHLINER_USER_HOME' => '/Users/me'))
+      allow(cli).to receive(:db_image_path).and_return('/root/.heighliner/databases/x/main/default.tar.bz')
+      allow(File).to receive(:write)
+      allow(File).to receive(:rename)
+
+      expect(Heighliner::CommandRunner).to receive(:run!) do |_out, cmd|
+        expect(cmd).to include('-v /Users/me/.heighliner/databases/x/main/default.tar.bz.partial:' \
+                               '/root/.heighliner/databases/x/main/default.tar.bz.partial')
+      end
+
+      cli.send(:save_db, 'default')
+    end
+
     it 'moves the finished snapshot into place' do
       allow(Heighliner::CommandRunner).to receive(:run!) do |_out, cmd|
         File.write(cmd[/tar cvjf (\S+)/, 1], 'new snapshot')
@@ -137,6 +152,23 @@ RSpec.describe Heighliner::Cli do
 
       expect(File.read(target)).to eq('new snapshot')
       expect(Dir.children(@dir)).to eq(['default.tar.bz'])
+    end
+  end
+
+  describe '#load_db_state_from' do
+    before do
+      allow(cli).to receive(:db_data_directory).and_return('/var/lib/data')
+      allow(Heighliner::Config).to receive_messages(out: StringIO.new, info_out: StringIO.new,
+                                                    config_dir: '/root/.kaiser')
+      stub_const('ENV', ENV.to_h.merge('_HEIGHLINER_POS' => 'docker', '_HEIGHLINER_USER_HOME' => '/Users/me'))
+    end
+
+    it 'mounts the snapshot file by its host path when running in docker' do
+      expect(Heighliner::CommandRunner).to receive(:run) do |_out, cmd|
+        expect(cmd).to include('-v /Users/me/.kaiser/databases/x/main/a.tar.bz:/root/.kaiser/databases/x/main/a.tar.bz')
+      end
+
+      cli.send(:load_db_state_from, file: '/root/.kaiser/databases/x/main/a.tar.bz', to_container: 'x-database')
     end
   end
 end
