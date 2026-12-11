@@ -82,18 +82,43 @@ RSpec.describe Heighliner::CommandRunner do
   end
 
   describe '.run!' do
-    out = StringIO.new
-    it 'does whatever run does' do
-      expect(described_class).to receive(:run).with(out, 'meow', env_vars: { 'FOO' => 'bar' }).and_return('0')
+    let(:out) { StringIO.new }
 
-      described_class.run!(out, 'meow', env_vars: { 'FOO' => 'bar' })
+    it 'does whatever run does' do
+      lines = []
+      described_class.run!(out, 'echo $FOO', env_vars: { 'FOO' => 'bar' }) { |line| lines << line }
+
+      expect(lines).to eq ['bar']
+      expect(out.string).to start_with("> echo $FOO\n")
     end
 
     it 'throws when the return code is not 0' do
-      allow(described_class).to receive(:run).with(out, 'woof', env_vars: { 'FOO' => 'bar' }).and_return('1')
+      expect { described_class.run!(out, 'false') }.to raise_error Heighliner::CmdError
+    end
 
-      expect { described_class.run!(out, 'woof', env_vars: { 'FOO' => 'bar' }) }
-        .to raise_error Heighliner::CmdError
+    it 'includes the output of the failed command in the error' do
+      expect { described_class.run!(out, "sh -c 'echo why; exit 3'") }
+        .to raise_error(Heighliner::CmdError, /exited with code 3\n--- last output ---\nwhy$/)
+    end
+
+    it 'keeps only the last 30 lines of output' do
+      expect { described_class.run!(out, "sh -c 'seq 1 40; exit 1'") }
+        .to raise_error(Heighliner::CmdError) { |e|
+          output = e.message.split("--- last output ---\n").last.lines.map(&:chomp)
+          expect(output).to eq((11..40).map(&:to_s))
+        }
+    end
+  end
+
+  describe '.run' do
+    it 'returns the status of a failed command without raising' do
+      expect(described_class.run(StringIO.new, "sh -c 'echo why; exit 3'")).to eq 3
+    end
+  end
+
+  describe Heighliner::CmdError do
+    it 'can still be built from just the command and status' do
+      expect(described_class.new('false', 1).message).to eq "ERROR\nfalse\n- exited with code 1"
     end
   end
 end

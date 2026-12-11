@@ -13,4 +13,8 @@ RSpec.describe Heighliner::Plugin do
     expect(Heighliner::Plugin.loaded?(:dummy)).to be_truthy
     expect(Heighliner::Plugin.loaded?(:not_a_plugin)).to be_falsey
   end
+
+  it 'loads quietly' do
+    expect { Class.new(Heighliner::Plugin) }.not_to output.to_stdout
+  end
 end

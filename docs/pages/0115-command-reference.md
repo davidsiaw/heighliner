@@ -14,6 +14,25 @@ These options can be used with any of the commands below.
 
 Verbose mode. This tells Heighliner to spit out all the output of the commands it runs so it is clear if something went wrong. By default, Heighliner simply writes a period character for each line of output to avoid being noisy.
 
+### How the command line is read
+
+The subcommand is the **first word that is not a flag**. Global options can go before it (`heighliner -v login ...`) or, for most commands, after it (`heighliner db_save mysnap -v`).
+
+`up`, `attach`, `login` and `root` pass a command line on to the container. For these, Heighliner reads its own flags only up to the first word that is not a flag, and everything from there on belongs to the command, flags included. `heighliner up -av rspec --fail-fast` attaches, is verbose and runs `rspec --fail-fast`. `--` ends Heighliner's flags explicitly, if you want the boundary spelled out: `heighliner -v login -- bundle exec rspec -v`.
+
+A word later on the line is never taken as a subcommand, so `heighliner login echo down` runs `echo down` in the container.
+
+An unknown subcommand fails with a short message and exit status 1:
+
+```
+heighliner: unknown subcommand 'stats'. Subcommands: init, deinit, up, down, ...
+Run `heighliner -h` for help.
+```
+
+Errors raised by Heighliner itself also exit with status 1.
+
+`heighliner help` prints the full help, the same as `heighliner -h`, and `heighliner help <subcommand>` prints that subcommand's help, the same as `heighliner <subcommand> -h`.
+
 ---
 
 ## `heighliner init`
@@ -67,44 +86,117 @@ Attaches to the process after starting up. By default Heighliner will start up t
 
 If you use this option, and bash `exit` or Ctrl+C interrupt out and the process you started ends, it will close the process. Unlike if you ran `heighliner up` without this option, and then ran `heighliner attach`.
 
+Before starting, it lists the Steerfile's `attach_mount`s (only those paths are live in the container) and warns about any that is a single file, since tools that replace a file leave the container seeing the old copy. See `attach_mount` in [the Steerfile](/0120-the-steerfile).
+
 ### Parameters
 
-This command takes a command line as parameters, which means you can go `heighliner up -av bash`. This will start the application in the foreground and run `bash`. You can also use it to go `heighliner up -av rails c` or `heighliner up -av sh -c 'mylongcommand; andmorestuff'` or whatever suits your fancy.
+This command takes a command line as parameters, which means you can go `heighliner up -av bash`. This will start the application in the foreground and run `bash`. You can also use it to go `heighliner up -av rails c` or whatever suits your fancy. Put `-a`/`-v` before the command: everything from the command's first word on is passed to it, flags included (see "How the command line is read" at the top of this page).
+
+The command is handed to docker as an argv, with the same rule as `heighliner login`, and nothing on the line is interpreted by a shell outside the container:
+
+- **no command** runs the image's default command;
+- **one argument** is run by `sh -c` in the container: `heighliner up -av 'mylongcommand; andmorestuff'`;
+- **several arguments** are run as they are, so quoted words stay whole: `heighliner up -av rspec -e "creates a user"`.
+
+### One attached session per environment
+
+An attached `up` (or `attach`) starts the environment's services, runs the app in the foreground and, when it ends, takes the services down again. Each `up` replaces the environment's running app container, so a second `up` replaces the first one's app.
+
+Heighliner records which session started the environment's current app, in `~/.heighliner/<ENV_NAME>.session`. When an attached session's app goes away:
+
+- If the session still owns the environment, it removes the app container and stops the services, then prints `Cleaning up...`. This also happens when the session is killed (`TERM`, or `HUP` from a closed terminal), so a killed session does not leave its app running.
+- If a later `up` has taken the environment over, it prints `Another session has taken over this environment; leaving its services alone.` and stops nothing, because the new session is using those services.
+
+### The database on a new branch
+
+The default database snapshot is kept per git branch (see `heighliner db_save` below). When you `up` on a branch that has no default snapshot yet:
+
+- if the database volume already exists, its current contents are kept and saved as this branch's default;
+- if the volume does not exist yet (the first `up`, or after `heighliner down`), the database is provisioned from scratch with the Steerfile's `db_reset_command`.
+
+To get a freshly provisioned database on a branch, use `heighliner db_reset_hard`.
 
 ### Errors
 
 - If you try running this command in a directory that has not been initialized, you will get the error:
 
 ```
-Error: No environment? Please use heighliner init <name>.
-Try --help for help.
+No environment? Please use heighliner init <name>
 ```
+
+- Environments are registered by the directory's absolute path, so a project that was moved or cloned again elsewhere looks uninitialized. If an environment is registered for a directory of the same name, the error says so:
+
+```
+No environment for /new/path/hats.
+An environment "hats" is registered for /old/path/hats.
+If this is the same project, move it back, or edit ~/.heighliner/config.yml to point "hats" at the new path. Otherwise: heighliner init <name>
+```
+
+  Running `init` again would give the project new ports and an empty database.
+
+- If Heighliner cannot tell which git branch the directory is on, it stops before touching the image or the database:
+
+```
+Cannot determine the git branch of /path/to/project:
+fatal: detected dubious ownership in repository at '/path/to/project'
+```
+
+  Fix git's complaint (here: `git config --global --add safe.directory /path/to/project` for the user running Heighliner) and run it again.
+
+- If the database container is not running once it has started (and its `waitscript`, if any, has finished), `up` stops and shows why:
+
+```
+Database container hats-db is not running. Its last log lines:
+<the last 50 lines of docker logs hats-db>
+```
+
+- The same check is made for each service from the Steerfile that `up` had to start:
+
+```
+Service container hats-redis is not running. Its last log lines:
+<the last 50 lines of docker logs hats-redis>
+```
+
+  Fix the container (often an image upgrade that no longer accepts the old data directory) rather than pointing the app at a different database or service.
 
 ---
 
 ## `heighliner login <cmd>`
 
-If there already exists a running process that was started by `heighliner up`, you can simply login from the side using the default user as defined in its Dockerfile this way. Usually you want to provide a parameter, such as `heighliner login bash` or something. It will always be started in TTY and interactive.
+If there already exists a running process that was started by `heighliner up`, you can simply login from the side using the default user as defined in its Dockerfile this way. With no command you get a shell (`sh`). It is interactive, and gets a TTY when your standard input is one.
+
+### Parameters
+
+The command runs **inside the container**; nothing on the line is interpreted by a shell outside it.
+
+- **One argument** is run by `sh -c` in the container, so `&&`, `;`, pipes, redirects, `$VAR` and `VAR=x` all work there:
+
+  ```
+  heighliner login 'cd spec && RAILS_ENV=test bundle exec rspec; echo "exit=$?"'
+  ```
+
+- **Several arguments** are run as they are through `env`, with no shell in between, so a leading `VAR=x` still works and arguments with spaces stay whole:
+
+  ```
+  heighliner login bundle exec rspec -fd spec/models
+  heighliner login RAILS_ENV=test psql -c 'select version()'
+  ```
+
+Everything from the first word that is not a flag belongs to the command (see "How the command line is read" at the top of this page).
 
 ### Errors
 
-- If you try and run this in a dir where the process is not up and running, you will get a message like this:
+- If the app is not running you will get:
 
 ```
-Error response from daemon: No such container: hats-app
-```
-
-or one like this:
-
-```
-Error response from daemon: container ceff5f43ca1632294512afd1ed88e30d051bd97438204bb34674fea75e001eab is not running
+App container hats-app is not running. Start it with 'heighliner -av up'.
 ```
 
 ---
 
 ## `heighliner root <cmd>`
 
-This command is essentially the same as `heighliner login` except it forces the login to use the `root` user. This can sometimes be useful if the container was built with very tight perms on the user, or does not have `sudo` installed in it.
+This command is essentially the same as `heighliner login` except it forces the login to use the `root` user. This can sometimes be useful if the container was built with very tight perms on the user, or does not have `sudo` installed in it. Its arguments are handled exactly as for `heighliner login`.
 
 ---
 
@@ -148,12 +240,102 @@ Try --help for help.
 
 ---
 
-## `heighliner logs`
+## `heighliner logs [app|db|<service>]`
 
-Continuously monitors the application container's logs.
+Shows a container's logs and, by default, keeps following them.
 
 ```
-heighliner logs
+heighliner logs                            # the app container, followed
+heighliner logs db --tail 50 --no-follow   # the last 50 lines of the database, then exit
+heighliner logs redis                      # a service from the Steerfile, by its name
+```
+
+### Parameters
+
+- `app` (or nothing): the application container, `<ENV_NAME>-app`.
+- `db`: the database container, `<ENV_NAME>-db`. Fails with `This Steerfile has no database.` if there is none.
+- a service name from the Steerfile: that service's container, `<ENV_NAME>-<service>`.
+
+Anything else fails and lists the valid names:
+
+```
+Unknown container 'postgres'. Valid names: app, db, redis
+```
+
+### Options
+
+#### `--tail N`
+
+Show only the last `N` lines.
+
+#### `--no-follow`
+
+Print the log and exit instead of following it. Use this from scripts and tools with a timeout.
+
+---
+
+## `heighliner status`
+
+Shows what is running for this environment and whether it is healthy. It is read-only: it starts, stops and creates nothing (it does not bring up the shared nginx, DNS or Chrome containers either). The only thing it runs is a throwaway `alpine` container on the Heighliner network to ask the app for an HTTP response, and only when the app is running and the Steerfile says `type :http`.
+
+```
+$ heighliner status
+env:       hats (branch main)
+work dir:  /home/me/hats
+url:       http://hats.lvh.me
+session:   present
+app:       hats-app running, HTTP 200
+db:        hats-db not running (exit code 1)
+redis:     hats-redis running
+shared:    nginx running, dns running, chrome running
+snapshots: default
+attach mounts: app -> /srv/app
+```
+
+### Options
+
+#### `--json`
+
+The same as JSON, for scripts and agents:
+
+```json
+{
+  "env": "hats",
+  "branch": "main",
+  "work_dir": "/home/me/hats",
+  "url": "http://hats.lvh.me",
+  "session": { "present": true },
+  "app": { "container": "hats-app", "exists": true, "running": true, "http": 200 },
+  "db": { "container": "hats-db", "exists": true, "running": false, "exit_code": 1, "finished_at": "..." },
+  "services": [ { "name": "redis", "container": "hats-redis", "exists": true, "running": true } ],
+  "shared": { "nginx": true, "dns": true, "chrome": true },
+  "snapshots": ["default"],
+  "attach_mounts": [["app", "/srv/app"]]
+}
+```
+
+- `db` is `null` when the Steerfile has no database.
+- `http` is present only for a running `type :http` app. It is the status code the app answered with (any code counts), or `null` when it does not answer.
+- `exit_code` and `finished_at` are present for a container that exists but is not running.
+- `snapshots` are the saved databases of the current branch (see `heighliner db_save`).
+
+#### `--wait-ready` and `--timeout N`
+
+Waits, polling every 2 seconds, and prints the final status (in the format chosen) when it is done:
+
+| Outcome | Exit status |
+|---|---|
+| the app is running and answers HTTP (or is running, for an app that is not `type :http`) | 0 |
+| the app, database or a service has a container that exists but is not running; its last 50 log lines go to stderr | 1 |
+| no app container is up when the timeout passes | 2 |
+
+`--timeout` is in seconds and defaults to 600. A container that had already stopped more than 30 seconds before the wait began (left over from an earlier run, say after a Docker restart) is not counted as a failure straight away, since `up` replaces it; if it is still stopped when the timeout passes, the exit status is 1.
+
+Use it after starting `up` in the background, instead of sleeping:
+
+```
+heighliner -av up > up.log 2>&1 &
+heighliner status --wait-ready --json
 ```
 
 ---
@@ -189,6 +371,8 @@ This means that if you
 
 it will save the state to a different file and not overwrite the db state saved when you were in the `main` branch. How it saves this file is actually an implementation detail and we don't make any guarantees about how it really works or if it will not change.
 
+The database container is stopped while the snapshot is written and is always started again afterwards, also when writing the snapshot fails. The snapshot is written to a temporary file and only then put in place, so a failed save leaves any earlier snapshot of the same name untouched.
+
 ---
 
 ## `heighliner db_load`
@@ -207,7 +391,7 @@ This is the same as running `heighliner db_load` with no arguments.
 
 ## `heighliner db_reset_hard`
 
-Sometimes a db state can become somewhat inconsistent or the command defined by `db_reset_command` in the [Steerfile](/0120-the-steerfile) does not handle all cases of db consistency. This command actually deletes the current state and re-initializes the database from scratch, and then runs the command defined by `db_reset_command`. This can be used to work around a messed up database state.
+Sometimes a db state can become somewhat inconsistent or the command defined by `db_reset_command` in the [Steerfile](/0120-the-steerfile) does not handle all cases of db consistency. This command actually deletes the current state and re-initializes the database from scratch, and then runs the command defined by `db_reset_command`. This can be used to work around a messed up database state. It is also how to get a freshly provisioned database on a new branch, since `up` keeps the existing data there (see "The database on a new branch" under `heighliner up`).
 
 ---
 

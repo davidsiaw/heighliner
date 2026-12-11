@@ -79,6 +79,20 @@ service 'redis', env: { 'REDIS_PASSWORD' => 'secret' }
 attach_mount 'app', '/srv/files/app'
 ```
 
+`heighliner up -a` and `heighliner attach` print the mounts before starting, with single files marked `(file)`:
+
+```
+Attach mounts: ./app -> /srv/files/app, ./Gemfile.lock -> /srv/Gemfile.lock (file)
+```
+
+Prefer mounting directories. A single file is bound by its inode, so a tool that replaces the file rather than writing into it (`bundler`, `sed -i`, editors that save through a rename) leaves the container seeing the old, deleted copy, and Heighliner warns about each one:
+
+```
+Warning: attach mount Gemfile.lock is a single file. Tools that replace it (bundler, sed -i) leave the container seeing the old copy; mount its directory instead, or restart after such edits.
+```
+
+Only what is mounted is live: a file added in a directory that is not mounted (say `bin/`) does not appear in the container until the image is rebuilt.
+
 - `expose` - Takes 1 parameter: The port of the server running inside the container. This port is not exposed on the host, so it will not occupy a port on the computer you run heighliner on. Instead, Heighliner will select a random port on the host computer to forward traffic to and from. You can only use this statement once. If you have multiple of these statements the last one will be used.
 
 ```ruby
@@ -86,7 +100,7 @@ attach_mount 'app', '/srv/files/app'
 expose 3636
 ```
 
-- `app_params` - Takes 1 parameter: A string of parameters to the `docker run` command to add custom environment variables with. Please refer to the docker documentation to see what kinds of parameters you can pass to the `docker run` command. By default this is just an empty string. You can only pass one of these. Any newline characters in the string will be converted into spaces.
+- `app_params` - Takes 1 parameter: A string of parameters to the `docker run` command to add custom environment variables with. Please refer to the docker documentation to see what kinds of parameters you can pass to the `docker run` command. By default this is just an empty string. You can only pass one of these. Any newline characters in the string will be converted into spaces. For `heighliner up -a` and `heighliner attach` the string is split into words the way a shell would (quotes group words, as in `-e "FOO=a b"`), but no shell runs it, so `$VAR` and `$(...)` are not expanded there.
 
 ```ruby
 # Example

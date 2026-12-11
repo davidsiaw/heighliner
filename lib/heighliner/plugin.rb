@@ -35,7 +35,8 @@ module Heighliner
     def self.inherited(plugin)
       super
 
-      puts "INHERITED #{plugin}"
+      # Runs at load time, before -v is parsed, so it cannot follow -v.
+      warn "INHERITED #{plugin}" if ENV['HEIGHLINER_DEBUG']
 
       # underscore class name
       name = plugin.to_s.split('::').last

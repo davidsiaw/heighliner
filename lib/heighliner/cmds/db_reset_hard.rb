@@ -14,7 +14,7 @@ module Heighliner
       def execute(_opts)
         ensure_setup
         FileUtils.rm db_image_path('default') if File.exist?(db_image_path('default'))
-        setup_db
+        setup_db(fresh: true)
       end
     end
   end

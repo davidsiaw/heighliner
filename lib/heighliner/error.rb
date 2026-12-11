@@ -7,8 +7,10 @@ module Heighliner
 
   # Raised when a command exits with non-zero exit status.
   class CmdError < Error
-    def initialize(cmd, status)
-      super "ERROR\n#{cmd}\n- exited with code #{status}"
+    def initialize(cmd, status, output: [])
+      message = "ERROR\n#{cmd}\n- exited with code #{status}"
+      message += "\n--- last output ---\n#{output.join("\n")}" unless output.empty?
+      super(message)
     end
   end
 end

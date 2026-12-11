@@ -29,7 +29,7 @@ parser = Optimist::Parser.new do
   banner <<~BANNER
     #{version}
 
-    Heighliner is a tool to make development a lot easier by defining how an application starts using a Steerfile in the source code's root directory.g
+    Heighliner is a tool to make development a lot easier by defining how an application starts using a Steerfile in the source code's root directory.
 
     Prerequisites
     =============
@@ -56,7 +56,7 @@ parser = Optimist::Parser.new do
 
     - #{Heighliner::SUB_COMMANDS.keys.join("\n- ")}
 
-    Type \`SUB_COMMAND -h\` for help with specific subcommands.
+    Type \`heighliner help SUB_COMMAND\` or \`heighliner SUB_COMMAND -h\` for help with specific subcommands.
 
     Global Parameters
     =================
@@ -65,15 +65,29 @@ parser = Optimist::Parser.new do
   global_opts.each { |o| opt(*o) }
 end
 
-commands = sub_command_strings & ARGV
+cmd, rest = Heighliner::Cli.split_subcommand(ARGV)
 
-if commands.empty?
+# `help SUBCOMMAND` is `SUBCOMMAND -h`, and plain `help` is `-h`.
+if cmd == 'help'
+  cmd, = Heighliner::Cli.split_subcommand(rest)
+  rest = ['-h']
+end
+
+if cmd.nil?
   Optimist.with_standard_exception_handling parser do
     raise Optimist::HelpNeeded
   end
 end
 
-cmd = commands.first
+unless sub_command_strings.include?(cmd)
+  warn "heighliner: unknown subcommand '#{cmd}'. Subcommands: #{sub_command_strings.join(', ')}"
+  warn 'Run `heighliner -h` for help.'
+  exit 1
+end
+
+# The subcommand is taken out here, so ARGV holds only global flags and the
+# subcommand's own arguments.
+ARGV.replace(rest)
 ## end parser hacks ##
 
 begin
@@ -81,6 +95,10 @@ begin
 rescue Heighliner::Error => e
   puts ''
   puts e.message
+  exit 1
 end
 
-puts ''
+# Finish the line of progress dots, on stderr where they went, so stdout ends
+# with the command's own output.
+out = Heighliner::Config.out
+warn '' if out.is_a?(Heighliner::Dotter) && out.dotted

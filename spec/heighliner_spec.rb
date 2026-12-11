@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'open3'
+require 'tmpdir'
 
 RSpec.describe Heighliner do
   it 'has a version number' do
@@ -31,10 +32,64 @@ RSpec.describe Heighliner do
     include_examples 'full help'
   end
 
-  context 'without a non existing subcommand' do
+  describe 'help' do
+    context 'without a subcommand' do
+      let(:args) { 'help' }
+
+      include_examples 'full help'
+    end
+
+    context 'with a subcommand' do
+      let(:args) { 'help login' }
+
+      it "prints that subcommand's help" do
+        expect(cmd_stdout.tr("\n", ' ')).to include(Heighliner::Cmds::Login.new.usage.lines.first.chomp)
+      end
+    end
+
+    context 'with an unknown subcommand' do
+      let(:args) { 'help joske' }
+
+      it 'gives the unknown subcommand error' do
+        expect(cmd_stderr).to include("unknown subcommand 'joske'")
+      end
+    end
+  end
+
+  context 'with a non existing subcommand' do
     let(:args) { 'joske' }
 
-    include_examples 'full help'
+    it 'names the problem briefly instead of printing the full help' do
+      expect(cmd_stderr).to include("unknown subcommand 'joske'")
+      expect(cmd_stderr).to include('heighliner -h')
+      expect(cmd_stdout).to eq ''
+    end
+  end
+
+  describe 'output' do
+    let(:home) { Dir.mktmpdir }
+    let(:cmd) { Open3.popen3({ 'HOME' => home }, "#{Dir.pwd}/exe/heighliner #{args}") }
+    let(:args) { 'set help-https' }
+
+    after { FileUtils.rm_rf(home) }
+
+    it 'does not end with a blank line' do
+      out = cmd_stdout
+      expect(out).to include('Notes on HTTPS')
+      expect(out).not_to end_with("\n\n")
+    end
+
+    it 'has no plugin loading noise' do
+      expect(cmd_stdout).not_to include('INHERITED')
+    end
+  end
+
+  context 'with -h' do
+    let(:args) { '-h' }
+
+    it 'has no stray characters in the banner' do
+      expect(cmd_stdout).to include("source code's root directory.\n")
+    end
   end
 
   describe 'init' do

@@ -25,6 +25,7 @@ require 'heighliner/cmds/login'
 require 'heighliner/cmds/show'
 require 'heighliner/cmds/set'
 require 'heighliner/cmds/root'
+require 'heighliner/cmds/status'
 
 require 'heighliner/plugin'
 
@@ -47,6 +48,7 @@ module Heighliner
     login: Heighliner::Cmds::Login,
     show: Heighliner::Cmds::Show,
     set: Heighliner::Cmds::Set,
-    root: Heighliner::Cmds::Root
+    root: Heighliner::Cmds::Root,
+    status: Heighliner::Cmds::Status
   }.freeze
 end

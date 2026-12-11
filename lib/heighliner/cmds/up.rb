@@ -3,6 +3,8 @@
 module Heighliner
   module Cmds
     class Up < Cli
+      passthrough_args
+
       option :attach,
              'Bind mount the current source code directory in the app container',
              short: '-a'

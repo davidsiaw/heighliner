@@ -3,18 +3,22 @@
 module Heighliner
   module Cmds
     class Root < Cli
+      passthrough_args
+
       def usage
         <<~USAGE
-          Executes a command on the application docker container as a root user.
+          Executes a command on the application docker container as the root user. Arguments are handled
+          as in \`heighliner login\`.
 
-          USAGE: heighliner root COMMAND
+          USAGE: heighliner root
+                 heighliner root 'apk add curl && curl -sI localhost:3000'
+                 heighliner root ls -la /srv
         USAGE
       end
 
       def execute(_opts)
         ensure_setup
-        cmd = (ARGV || []).join(' ')
-        exec "docker exec -ti --user root #{app_container_name} #{cmd}"
+        exec_in_app(ARGV, user: 'root')
       end
     end
   end

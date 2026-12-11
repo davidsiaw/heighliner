@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require 'optimist'
+require 'open3'
+require 'shellwords'
 require 'heighliner/command_runner'
 require 'active_support/core_ext/object/blank'
 
@@ -51,11 +53,24 @@ module Heighliner
       # the scope to Optimist::Parser. We can still reference variables but we can't
       # call instance methods of a Heighliner::Cli class.
       u = usage
+      passthrough = self.class.passthrough_args?
       Optimist.options do
         banner u
+        stop_on_unknown if passthrough
 
         global_opts.each { |o| opt(*o) }
       end
+    end
+
+    # The subcommand is the first word that is not a flag. Anything after it
+    # belongs to the subcommand, even words that name other subcommands, as in
+    # `login echo up`. Returns [subcommand or nil, the other arguments in order].
+    def self.split_subcommand(argv)
+      index = argv.index { |arg| !arg.start_with?('-') }
+      return [nil, argv.dup] if index.nil?
+
+      rest = argv.dup
+      [rest.delete_at(index), rest]
     end
 
     def self.register(name, klass)
@@ -67,12 +82,8 @@ module Heighliner
       cmd = @subcommands[name]
       opts = cmd.define_options(global_opts + cmd.class.options)
 
-      # The define_options method has stripped all arguments from the cli so now
-      # all that we're left with in ARGV are the subcommand to be run and possibly
-      # its own subcommands. We remove the subcommand here so each subcommand can
-      # easily use ARGV.shift to access its own subcommands.
-      ARGV.shift
-
+      # exe/heighliner has already removed the subcommand, and define_options
+      # has removed the flags, so ARGV holds just the subcommand's own arguments.
       Heighliner::Config.load(Dir.pwd, use_steerfile: cmd.use_steerfile)
 
       # We do all this work in here instead of the exe/heighliner file because we
@@ -118,12 +129,13 @@ module Heighliner
     end
 
     def start_services
-      services.each do |service|
+      started = services.select do |service|
         Config.info_out.puts "Starting service: #{service.name}"
         run_if_dead(
           service.shared_name, service.start_docker_command
         )
       end
+      settle_and_check(started.map { |s| [s.shared_name, 'Service'] })
     end
 
     def stop_services
@@ -139,12 +151,27 @@ module Heighliner
       create_if_volume_not_exist db_volume_name
     end
 
-    def setup_db
+    # fresh: true rebuilds the database even if the volume already holds one
+    # (db_reset_hard). Without it, an existing volume is never deleted: a branch
+    # with no snapshot yet adopts the current data as its default instead.
+    def setup_db(fresh: false)
+      volume_existed = volume_exists?(db_volume_name)
       ensure_db_volume
       start_db
       return if File.exist?(default_db_image)
       return unless db_present?
 
+      if volume_existed && !fresh
+        Config.info_out.puts "No default snapshot for branch '#{current_branch}': " \
+                             "keeping the existing database and saving it as this branch's default"
+        save_db('default')
+        return
+      end
+
+      provision_db
+    end
+
+    def provision_db
       # Some databases keep state around, best to clean it.
       stop_db
       delete_db_volume
@@ -162,12 +189,21 @@ module Heighliner
       save_db('default')
     end
 
+    # Writes to a .partial file and renames it into place, so a failed snapshot
+    # never replaces a good one, and always restarts the database it stopped.
     def save_db(name)
       return unless db_present?
 
+      target = db_image_path(name)
+      partial = "#{target}.partial"
       killrm db_container_name
-      save_db_state_from container: db_volume_name, to_file: db_image_path(name)
-      start_db
+      save_db_state_from container: db_volume_name, to_file: partial
+      File.rename(partial, target)
+    ensure
+      if partial
+        FileUtils.rm_f(partial)
+        start_db
+      end
     end
 
     def load_db(name)
@@ -191,7 +227,7 @@ module Heighliner
     def save_db_state_from(container:, to_file:)
       Config.info_out.puts 'Saving database state'
       File.write(to_file, '')
-      CommandRunner.run Config.out, "docker run --rm
+      CommandRunner.run! Config.out, "docker run --rm
         -v #{container}:#{db_data_directory}
         -v #{to_file}:#{to_file}
         ruby:alpine
@@ -227,7 +263,38 @@ module Heighliner
         #{db_params}
         #{db_image}
         #{db_commands}"
-      wait_for_db unless db_waitscript.nil?
+      if db_waitscript.nil?
+        settle_and_check([[db_container_name, 'Database']])
+      else
+        wait_for_db
+      end
+    end
+
+    # A waitscript can give up and still exit 0, and a container can die a
+    # moment after `docker run -d` returns, so look at the container itself.
+    def ensure_running!(container, kind)
+      return unless container_dead?(container)
+
+      raise Heighliner::Error,
+            "#{kind} container #{container} is not running. Its last log lines:\n" \
+            "#{container_log_tail(container, 50)}"
+    end
+
+    # Watches freshly started containers for a short while, so one that dies
+    # at once is caught. containers: [[name, kind], ...]
+    def settle_and_check(containers, seconds: 2, interval: 0.5)
+      return if containers.empty?
+
+      (seconds / interval).ceil.times do
+        containers.each { |name, kind| ensure_running!(name, kind) }
+        sleep interval
+      end
+      containers.each { |name, kind| ensure_running!(name, kind) }
+    end
+
+    def container_log_tail(container, lines)
+      out, _status = Open3.capture2e('docker', 'logs', '--tail', lines.to_s, container)
+      out
     end
 
     def delete_db_volume
@@ -252,43 +319,125 @@ module Heighliner
       db_image_path('default')
     end
 
+    # Runs a command in the app container. The command is handed to docker as
+    # an argv, so nothing is parsed by a shell outside the container: one
+    # argument is a script for `sh -c` inside it, several are run through `env`
+    # so that a leading VAR=x still works.
+    def exec_in_app(args, user: nil)
+      if container_dead?(app_container_name)
+        raise Heighliner::Error,
+              "App container #{app_container_name} is not running. Start it with 'heighliner -av up'."
+      end
+
+      flags = $stdin.tty? ? ['-ti'] : ['-i']
+      flags += ['--user', user] if user
+      command = container_command(args, none: ['sh'], several: ['env'])
+      exec('docker', 'exec', *flags, app_container_name, *command)
+    end
+
+    # The rule login, root and attach share for turning the user's words into
+    # the container's argv: one argument is a script for `sh -c`, several are
+    # run as they are (after `several`), none gives `none`.
+    def container_command(args, none:, several: [])
+      case args.length
+      when 0 then none
+      when 1 then ['sh', '-c', args.first]
+      else several + args
+      end
+    end
+
+    # Whoever last started this env's app container owns it, recorded as a
+    # token in this file. An attached session whose container was replaced by a
+    # later `up` sees someone else's token and leaves the services alone, rather
+    # than stopping the ones the new session is using.
+    def session_file
+      "#{Config.config_dir}/#{envname}.session"
+    end
+
+    def claim_session
+      token = SecureRandom.hex(8)
+      File.write(session_file, token)
+      token
+    end
+
+    def session_owned?(token)
+      File.exist?(session_file) && File.read(session_file) == token
+    end
+
     def attach_app
+      # Claim before killing the old container: it is the kill that wakes the
+      # old session up, and by then it must see that it has been replaced.
+      session = claim_session
+      killrm app_container_name
       start_services
 
       puts 'Attaching to app...'
+      announce_attach_mounts
 
-      cmd = (ARGV || []).join(' ')
+      argv = [
+        'docker', 'run', '-ti',
+        '--name', app_container_name,
+        '--network', network_name,
+        '--dns', ip_of_container(Config.config[:shared_names][:dns]),
+        '--dns-search', http_suffix,
+        '-p', "#{app_port}:#{app_expose}",
+        '-e', "DEV_APPLICATION_HOST=#{envname}.#{http_suffix}",
+        '-e', "VIRTUAL_HOST=#{envname}.#{http_suffix}",
+        '-e', "VIRTUAL_PORT=#{app_expose}",
+        *attach_mount_volumes,
+        *Shellwords.split(app_params),
+        "heighliner:#{envname}-#{current_branch}",
+        *container_command(ARGV || [], none: [])
+      ]
+
+      puts Shellwords.join(argv)
+      system(*argv)
+    ensure
+      release_session(session) if session
+    end
+
+    def attach_mount_volumes
+      Config.steerfile.attach_mounts.flat_map { |from, to| ['-v', "#{Config.work_dir}/#{from}:#{to}"] }
+    end
+
+    # A single-file bind mount follows the file's inode, so a tool that
+    # replaces the file (bundler, sed -i, editors saving via rename) leaves the
+    # container seeing the old, deleted copy.
+    def announce_attach_mounts
+      mounts = Config.steerfile.attach_mounts
+      return if mounts.empty?
+
+      files = mounts.select { |from, _to| File.file?("#{Config.work_dir}/#{from}") }.map(&:first)
+      list = mounts.map { |from, to| "./#{from} -> #{to}#{' (file)' if files.include?(from)}" }
+      Config.info_out.puts "Attach mounts: #{list.join(', ')}"
+      files.each do |from|
+        Config.info_out.puts "Warning: attach mount #{from} is a single file. Tools that replace it " \
+                             '(bundler, sed -i) leave the container seeing the old copy; mount its ' \
+                             'directory instead, or restart after such edits.'
+      end
+    end
+
+    # Also runs when the session is killed (TERM from spice, HUP from a closed
+    # terminal), in which case the app container is still running: take it down
+    # too, so that once this process has gone the app is really gone.
+    def release_session(token)
+      unless session_owned?(token)
+        Config.out.puts 'Another session has taken over this environment; leaving its services alone.'
+        return
+      end
+
       killrm app_container_name
-
-      attach_mounts = Config.steerfile.attach_mounts
-      volumes = attach_mounts.map { |from, to| "-v #{`pwd`.chomp}/#{from}:#{to}" }.join(' ')
-
-      cmd = "docker run -ti
-        --name #{app_container_name}
-        --network #{network_name}
-        --dns #{ip_of_container(Config.config[:shared_names][:dns])}
-        --dns-search #{http_suffix}
-        -p #{app_port}:#{app_expose}
-        -e DEV_APPLICATION_HOST=#{envname}.#{http_suffix}
-        -e VIRTUAL_HOST=#{envname}.#{http_suffix}
-        -e VIRTUAL_PORT=#{app_expose}
-        #{volumes}
-        #{app_params}
-        heighliner:#{envname}-#{current_branch} #{cmd}".tr("\n", ' ')
-
-      puts cmd
-      system cmd
-
       stop_services
-
+      FileUtils.rm_f(session_file)
       Config.out.puts 'Cleaning up...'
     end
 
     def start_app
+      claim_session
+      killrm app_container_name
       start_services
 
       Config.info_out.puts 'Starting up application'
-      killrm app_container_name
       CommandRunner.run! Config.out, "docker run -d
         --name #{app_container_name}
         --network #{network_name}
@@ -396,11 +545,25 @@ module Heighliner
       Config.info_out.puts 'Started successfully!'
     end
 
+    # Asks the app over the docker network, as nginx would. Busybox wget
+    # prints the response headers with -S, also for an error status. The last
+    # status line wins, so a followed redirect reports where it ended up.
+    # nil when nothing answers.
+    def probe_http
+      out, _status = Open3.capture2e(
+        'docker', 'run', '--rm', '--network', network_name, 'alpine',
+        'wget', '-q', '-S', '-T', '5', '-O', '/dev/null', "http://#{app_container_name}:#{app_expose}"
+      )
+      code = out.scan(%r{HTTP/\d(?:\.\d)?\s+(\d{3})}).last
+      code && code.first.to_i
+    end
+
     def wait_for_db
       return unless db_present?
 
       Config.info_out.puts 'Waiting for database to start...'
       run_blocking_script(db_image, db_waitscript_params, db_waitscript)
+      ensure_running!(db_container_name, 'Database')
       Config.info_out.puts 'Started.'
     end
 
@@ -499,13 +662,46 @@ module Heighliner
     end
 
     def current_branch
-      `git branch | grep \\* | cut -d ' ' -f2`.chomp.gsub(/[^\-_0-9a-z]+/, '-')
+      @current_branch ||= begin
+        out, status = Open3.capture2e('git', 'rev-parse', '--abbrev-ref', 'HEAD', chdir: Config.work_dir)
+        branch = out.strip
+        unless status.success? && !branch.empty?
+          raise Heighliner::Error, "Cannot determine the git branch of #{Config.work_dir}:\n#{branch}"
+        end
+
+        # A detached HEAD used to come out of `git branch` as "(HEAD detached at ...)",
+        # which sanitised to "-". Keep that, so existing image tags and snapshots still match.
+        branch = '(HEAD' if branch == 'HEAD'
+        branch.gsub(/[^\-_0-9a-z]+/, '-')
+      end
+    rescue Errno::ENOENT => e
+      raise Heighliner::Error, "Cannot determine the git branch of #{Config.work_dir}: #{e.message}"
+    end
+
+    def volume_exists?(vol)
+      !JSON.parse(`docker volume inspect #{vol} 2>/dev/null`).empty?
     end
 
     def ensure_env
       return unless envname.nil?
 
-      Optimist.die('No environment? Please use heighliner init <name>')
+      raise Heighliner::Error, missing_env_message
+    end
+
+    # Environments are keyed by absolute path, so a moved or re-cloned repo
+    # looks uninitialised. Point at a registration under the same directory
+    # name, so that `init` is not run again (new ports, empty database).
+    def missing_env_message
+      base = File.basename(Config.work_dir)
+      moved = Config.config[:envnames].select { |path, _name| File.basename(path) == base }
+      return 'No environment? Please use heighliner init <name>' if moved.empty?
+
+      lines = ["No environment for #{Config.work_dir}."]
+      moved.each { |path, name| lines << "An environment \"#{name}\" is registered for #{path}." }
+      lines << "If this is the same project, move it back, or edit #{Config.config_file} to point " \
+               "#{moved.values.map { |n| "\"#{n}\"" }.join(' or ')} at the new path. " \
+               'Otherwise: heighliner init <name>'
+      lines.join("\n")
     end
 
     def http_suffix
@@ -696,9 +892,15 @@ module Heighliner
       true
     end
 
-    def container_dead?(container)
+    # The container's `State` from docker inspect, or nil if it does not exist.
+    def container_state(container)
       x = JSON.parse(`docker inspect #{container} 2>/dev/null`)
-      x.empty? || x[0]['State']['Running'] == false
+      x.empty? ? nil : x[0]['State']
+    end
+
+    def container_dead?(container)
+      state = container_state(container)
+      state.nil? || state['Running'] == false
     end
 
     def if_container_dead(container)
@@ -708,8 +910,7 @@ module Heighliner
     end
 
     def create_if_volume_not_exist(vol)
-      x = JSON.parse(`docker volume inspect #{vol} 2>/dev/null`)
-      return unless x.empty?
+      return if volume_exists?(vol)
 
       CommandRunner.run! Config.out, "docker volume create #{vol}"
     end
@@ -730,6 +931,7 @@ module Heighliner
         Config.info_out.puts "Starting up #{container}"
         killrm container
         CommandRunner.run Config.out, command
+        true
       end
     end
 
