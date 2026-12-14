@@ -1,5 +1,9 @@
 # frozen_string_literal: true
 
+require 'fileutils'
+require 'optimist'
+require 'yaml'
+
 module Heighliner
   class Config
     class << self

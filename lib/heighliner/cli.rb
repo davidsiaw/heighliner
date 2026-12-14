@@ -1,7 +1,11 @@
 # frozen_string_literal: true
 
+require 'erb'
+require 'fileutils'
+require 'json'
 require 'optimist'
 require 'open3'
+require 'securerandom'
 require 'shellwords'
 require 'heighliner/command_runner'
 require 'active_support/core_ext/object/blank'

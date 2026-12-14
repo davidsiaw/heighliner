@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'optimist'
+
 module Heighliner
   # This class is responsible for parsing the Steerfile
   class Steerfile

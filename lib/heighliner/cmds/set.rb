@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require 'json'
+require 'optimist'
+require 'active_support/core_ext/object/blank'
 require 'heighliner/cmds/set_help'
 
 module Heighliner

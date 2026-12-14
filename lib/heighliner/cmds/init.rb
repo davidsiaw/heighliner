@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'optimist'
+
 module Heighliner
   module Cmds
     class Init < Cli
