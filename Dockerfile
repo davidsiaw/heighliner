@@ -1,6 +1,6 @@
-FROM docker AS docker
+FROM docker:29.10.2 AS docker
 
-FROM ruby:slim
+FROM ruby:4.0.10-slim
 
 COPY --from=docker /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker /usr/local/libexec/docker/cli-plugins/docker-buildx /usr/local/libexec/docker/cli-plugins/docker-buildx
